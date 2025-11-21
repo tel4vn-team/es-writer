@@ -2,11 +2,13 @@ package es_writer
 
 import (
 	"context"
+	"sync"
 
 	"github.com/sirupsen/logrus"
 	"github.com/streadway/amqp"
 	"gopkg.in/DataDog/dd-trace-go.v1/ddtrace"
 	"gopkg.in/DataDog/dd-trace-go.v1/ddtrace/tracer"
+	"gopkg.in/olivere/elastic.v5"
 )
 
 type RabbitMqInput struct {
@@ -15,7 +17,17 @@ type RabbitMqInput struct {
 }
 
 func (this *RabbitMqInput) messages(flags Container) <-chan amqp.Delivery {
-	queue, err := this.ch.QueueDeclare(*flags.QueueName, false, false, false, false, nil, )
+	// Declare main queue with dead letter exchange
+	queue, err := this.ch.QueueDeclare(
+		*flags.QueueName,
+		false, // durable
+		false, // delete when unused
+		false, // exclusive
+		false, // no-wait
+		amqp.Table{
+			"x-dead-letter-exchange": *flags.Exchange + "-dlx",
+		},
+	)
 	if nil != err {
 		logrus.Panic(err)
 	}
@@ -33,7 +45,7 @@ func (this *RabbitMqInput) messages(flags Container) <-chan amqp.Delivery {
 	return messages
 }
 
-func (this *RabbitMqInput) start(ctx context.Context, flags Container, handler PushCallback) error {
+func (this *RabbitMqInput) start(ctx context.Context, flags Container, handler PushCallback, bufferMutex *sync.Mutex) error {
 	messages := this.messages(flags)
 	for {
 		select {
@@ -41,9 +53,9 @@ func (this *RabbitMqInput) start(ctx context.Context, flags Container, handler P
 			return ctx.Err()
 
 		case message := <-messages:
-			bufferMutext.Lock()
+			bufferMutex.Lock()
 			this.onMessage(ctx, message, handler)
-			bufferMutext.Unlock()
+			bufferMutex.Unlock()
 		}
 	}
 }
@@ -69,7 +81,7 @@ func (this *RabbitMqInput) onMessage(ctx context.Context, m amqp.Delivery, handl
 		defer span.Finish()
 	}
 
-	err, ack, buffer := handler(ctx, m.Body)
+	err, ack, buffer := handler(ctx, m.Body, m.DeliveryTag)
 	if err != nil {
 		logrus.WithError(err).Errorln("Failed to handle new message: " + string(m.Body))
 	}
@@ -83,10 +95,56 @@ func (this *RabbitMqInput) onMessage(ctx context.Context, m amqp.Delivery, handl
 	}
 }
 
-func (this *RabbitMqInput) onFlush() {
-	for _, deliveryTag := range this.tags {
-		this.ch.Ack(deliveryTag, true)
+func (this *RabbitMqInput) onFlush(results []BulkItemResult) {
+	successCount := 0
+	nackRetriableCount := 0
+	nackPermanentCount := 0
+
+	for _, result := range results {
+		if result.Success {
+			// ACK successful writes
+			this.ch.Ack(result.DeliveryTag, false)
+			successCount++
+		} else if result.Retriable {
+			// NACK with requeue for retriable errors
+			this.ch.Nack(result.DeliveryTag, false, true)
+			nackRetriableCount++
+			logrus.
+				WithField("deliveryTag", result.DeliveryTag).
+				WithField("errorType", getErrorType(result.Error)).
+				Warnln("retriable error - message requeued")
+		} else {
+			// NACK without requeue for permanent errors (goes to DLQ)
+			this.ch.Nack(result.DeliveryTag, false, false)
+			nackPermanentCount++
+			logrus.
+				WithField("deliveryTag", result.DeliveryTag).
+				WithField("errorType", getErrorType(result.Error)).
+				WithField("errorReason", getErrorReason(result.Error)).
+				Errorln("permanent error - message sent to DLQ")
+		}
 	}
 
-	this.tags = this.tags[:0]
+	logrus.
+		WithField("success", successCount).
+		WithField("nackRetriable", nackRetriableCount).
+		WithField("nackPermanent", nackPermanentCount).
+		Infoln("batch acknowledgment completed")
+
+	// Clear tags
+	this.tags = nil
+}
+
+func getErrorType(err *elastic.ErrorDetails) string {
+	if err == nil {
+		return ""
+	}
+	return err.Type
+}
+
+func getErrorReason(err *elastic.ErrorDetails) string {
+	if err == nil {
+		return ""
+	}
+	return err.Reason
 }

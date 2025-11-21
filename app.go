@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/sync/errgroup"
@@ -14,15 +15,25 @@ import (
 	"gopkg.in/olivere/elastic.v5"
 )
 
-type PushCallback func(context.Context, []byte) (error, bool, bool)
+type PushCallback func(context.Context, []byte, uint64) (error, bool, bool)
+
+// BulkItemResult represents the result of a single bulk operation
+type BulkItemResult struct {
+	Index       int
+	DeliveryTag uint64
+	Success     bool
+	Error       *elastic.ErrorDetails
+	Retriable   bool
+}
 
 type App struct {
 	debug bool
 
 	// RabbitMQ
-	rabbit *RabbitMqInput
-	buffer *action.Container
-	count  int
+	rabbit      *RabbitMqInput
+	buffer      *action.Container
+	bufferMutex sync.Mutex
+	count       int
 
 	// message filtering
 	urlContains    string
@@ -38,7 +49,7 @@ func (this *App) Run(ctx context.Context, container Container) {
 	handler := this.push()
 
 	eg := errgroup.Group{}
-	eg.Go(func() error { return this.rabbit.start(ctx, container, handler) })
+	eg.Go(func() error { return this.rabbit.start(ctx, container, handler, &this.bufferMutex) })
 	eg.Go(func() error { return this.loop(ctx, container) })
 	err := eg.Wait()
 	if nil != err {
@@ -56,9 +67,9 @@ func (this *App) loop(ctx context.Context, container Container) error {
 
 		case <-ticker.C:
 			if this.buffer.Length() > 0 {
-				bufferMutext.Lock()
+				this.bufferMutex.Lock()
 				this.flush(ctx)
-				bufferMutext.Unlock()
+				this.bufferMutex.Unlock()
 			}
 		}
 	}
@@ -66,7 +77,7 @@ func (this *App) loop(ctx context.Context, container Container) error {
 }
 
 func (this *App) push() PushCallback {
-	return func(ctx context.Context, body []byte) (error, bool, bool) {
+	return func(ctx context.Context, body []byte, deliveryTag uint64) (error, bool, bool) {
 		buffer := false
 		ack := false
 		element, err := action.NewElement(body)
@@ -101,7 +112,8 @@ func (this *App) push() PushCallback {
 			return err, ack, buffer
 		}
 
-		this.buffer.Add(element)
+		// Add element with delivery tag
+		this.buffer.Add(element, deliveryTag)
 
 		if this.buffer.Length() < this.count {
 			buffer = true
@@ -144,22 +156,29 @@ func (this *App) flush(ctx context.Context) {
 		bulk.Add(element)
 	}
 
-	this.doFlush(ctx, bulk)
+	// Get per-item results from Elasticsearch
+	results := this.doFlush(ctx, bulk)
+
+	// Clear buffer before ACK/NACK
 	this.buffer.Clear()
-	this.rabbit.onFlush()
+
+	// Selectively ACK/NACK based on ES response
+	this.rabbit.onFlush(results)
 }
 
-func (this *App) doFlush(ctx context.Context, bulk *elastic.BulkService) {
+func (this *App) doFlush(ctx context.Context, bulk *elastic.BulkService) []BulkItemResult {
 	var hasError error
 	var retriableError bool
+	var res *elastic.BulkResponse
+
+	deliveryTags := this.buffer.DeliveryTags()
+	results := make([]BulkItemResult, len(deliveryTags))
 
 	for _, retry := range retriesInterval {
-		res, err := bulk.Do(ctx)
+		res, hasError = bulk.Do(ctx)
 
-		if err != nil {
-			hasError = err
-
-			if this.isErrorRetriable(err) {
+		if hasError != nil {
+			if this.isErrorRetriable(hasError) {
 				retriableError = true
 				time.Sleep(retry)
 				continue
@@ -169,17 +188,118 @@ func (this *App) doFlush(ctx context.Context, bulk *elastic.BulkService) {
 			}
 		}
 
-		this.verboseResponse(res)
-
-		break
+		// Success - parse individual item results
+		return this.parseBulkResponse(res, deliveryTags)
 	}
 
+	// Total failure - mark all items as failed
 	if hasError != nil {
 		logrus.
 			WithError(hasError).
 			WithField("retriable", retriableError).
-			Panicln("failed flushing")
+			Errorln("failed flushing to Elasticsearch")
+
+		for i := range results {
+			results[i] = BulkItemResult{
+				Index:       i,
+				DeliveryTag: deliveryTags[i],
+				Success:     false,
+				Retriable:   retriableError,
+			}
+		}
 	}
+
+	return results
+}
+
+// parseBulkResponse converts ES bulk response to per-item results
+func (this *App) parseBulkResponse(res *elastic.BulkResponse, deliveryTags []uint64) []BulkItemResult {
+	results := make([]BulkItemResult, len(deliveryTags))
+
+	for i, rItem := range res.Items {
+		result := BulkItemResult{
+			Index:       i,
+			DeliveryTag: deliveryTags[i],
+			Success:     true,
+			Retriable:   false,
+		}
+
+		// Check each operation type (index, update, delete)
+		for opType, riValue := range rItem {
+			if riValue.Error != nil {
+				result.Success = false
+				result.Error = riValue.Error
+				result.Retriable = this.isItemErrorRetriable(riValue.Error)
+
+				logrus.
+					WithField("operation", opType).
+					WithField("index", riValue.Index).
+					WithField("type", riValue.Type).
+					WithField("id", riValue.Id).
+					WithField("deliveryTag", deliveryTags[i]).
+					WithField("errorType", riValue.Error.Type).
+					WithField("errorReason", riValue.Error.Reason).
+					WithField("retriable", result.Retriable).
+					Errorf("failed to process item %d", i)
+			}
+		}
+
+		results[i] = result
+	}
+
+	logrus.
+		WithField("took", res.Took).
+		WithField("total", len(results)).
+		WithField("succeeded", countSuccessful(results)).
+		WithField("failed", len(results)-countSuccessful(results)).
+		Infoln("bulk operation completed")
+
+	return results
+}
+
+// isItemErrorRetriable determines if an individual item error can be retried
+func (this *App) isItemErrorRetriable(err *elastic.ErrorDetails) bool {
+	if err == nil {
+		return false
+	}
+
+	// Retriable errors based on error type:
+	// - version_conflict_engine_exception (can retry)
+	// - circuit_breaking_exception (temporary)
+	// - es_rejected_execution_exception (temporary)
+	// - unavailable_shards_exception (temporary)
+	switch err.Type {
+	case "version_conflict_engine_exception",
+		"circuit_breaking_exception",
+		"es_rejected_execution_exception",
+		"unavailable_shards_exception":
+		return true
+	}
+
+	// Check if error reason contains retriable indicators
+	if strings.Contains(err.Reason, "too many requests") ||
+		strings.Contains(err.Reason, "service unavailable") ||
+		strings.Contains(err.Reason, "unavailable") {
+		return true
+	}
+
+	// Non-retriable errors:
+	// - mapper_parsing_exception (wrong data type)
+	// - illegal_argument_exception (invalid data)
+	// - index_not_found_exception (index deleted)
+	// - strict_dynamic_mapping_exception (mapping issue)
+	return false
+}
+
+// countSuccessful counts how many items succeeded
+func countSuccessful(results []BulkItemResult) int {
+	count := 0
+	for _, r := range results {
+		if r.Success {
+			count++
+		}
+	}
+	return count
 }
 
 func (this *App) isErrorRetriable(err error) bool {
@@ -200,19 +320,3 @@ func (this *App) isErrorRetriable(err error) bool {
 	return retriable
 }
 
-func (this *App) verboseResponse(res *elastic.BulkResponse) {
-	for _, rItem := range res.Items {
-		for riKey, riValue := range rItem {
-			if riValue.Error != nil {
-				logrus.
-					WithField("key", riKey).
-					WithField("type", riValue.Error.Type).
-					WithField("phase", riValue.Error.Phase).
-					WithField("reason", riValue.Error.Reason).
-					Errorf("failed to process item %s", riKey)
-			}
-		}
-	}
-
-	logrus.Debugln("[push] bulk took: ", res.Took)
-}

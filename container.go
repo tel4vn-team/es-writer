@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"strconv"
-	"sync"
 	"time"
 
 	"github.com/sirupsen/logrus"
@@ -18,7 +17,6 @@ import (
 )
 
 var (
-	bufferMutext    sync.Mutex
 	retriesInterval = []time.Duration{
 		15 * time.Second,
 		30 * time.Second,
@@ -156,6 +154,34 @@ func (this *Container) queueChannel(con *amqp.Connection) (*amqp.Channel, error)
 	if nil != err {
 		ch.Close()
 
+		return nil, err
+	}
+
+	// Declare dead letter exchange for failed messages
+	err = ch.ExchangeDeclare(*this.Exchange+"-dlx", "direct", true, false, false, false, nil)
+	if nil != err {
+		ch.Close()
+		return nil, err
+	}
+
+	// Declare dead letter queue
+	_, err = ch.QueueDeclare(
+		*this.QueueName+"-dlq",
+		true,  // durable
+		false, // delete when unused
+		false, // exclusive
+		false, // no-wait
+		nil,
+	)
+	if nil != err {
+		ch.Close()
+		return nil, err
+	}
+
+	// Bind DLQ to DLX
+	err = ch.QueueBind(*this.QueueName+"-dlq", "#", *this.Exchange+"-dlx", false, nil)
+	if nil != err {
+		ch.Close()
 		return nil, err
 	}
 

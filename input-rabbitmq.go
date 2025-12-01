@@ -15,7 +15,8 @@ type RabbitMqInput struct {
 }
 
 func (this *RabbitMqInput) messages(flags Container) <-chan amqp.Delivery {
-	queue, err := this.ch.QueueDeclare(*flags.QueueName, false, false, false, false, nil, )
+
+	queue, err := this.ch.QueueDeclare(*flags.QueueName, true, false, false, false, nil)
 	if nil != err {
 		logrus.Panic(err)
 	}

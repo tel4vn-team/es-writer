@@ -152,7 +152,7 @@ func (this *Container) queueChannel(con *amqp.Connection) (*amqp.Channel, error)
 		return nil, fmt.Errorf("unsupported channel kind: %s", *this.Kind)
 	}
 
-	err = ch.ExchangeDeclare(*this.Exchange, *this.Kind, false, false, false, false, nil)
+	err = ch.ExchangeDeclare(*this.Exchange, *this.Kind, true, false, false, false, nil)
 	if nil != err {
 		ch.Close()
 

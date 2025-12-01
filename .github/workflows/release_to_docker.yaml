@@ -1,0 +1,120 @@
+name: CI Pitel CRM Microservices - Release Docker
+
+on:
+  push:
+    branches:
+      - develop
+
+env:
+  TARGET_BRANCH: ${{ github.ref_name }}
+  DOCKER_IMAGE: ${{ secrets.DOCKERHUB_USERNAME }}/pitel-es-writer-microservices
+  DEV_DEPLOY_FOLDER: /opt/pitel-dev
+  UAT_DEPLOY_FOLDER: /opt/pitel-uat
+  PROD_DEPLOY_FOLDER: /opt/pitel-prod
+
+jobs:
+  branch_build_test:
+    runs-on: cicd-main-01
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24.x"
+
+      - name: Install dependencies
+        run: go get .
+
+      - name: Build
+        run: go build -v ./...
+
+      - name: Test with the Go CLI
+        run: go test ./... -coverprofile=coverage.out
+
+  branch_build_setup:
+    runs-on: cicd-main-01
+    needs: [branch_build_test]
+    outputs:
+      gh_branch_name: ${{ steps.set_env_variables.outputs.TARGET_BRANCH }}
+      gh_buildx_driver: ${{ steps.set_env_variables.outputs.BUILDX_DRIVER }}
+      gh_buildx_version: ${{ steps.set_env_variables.outputs.BUILDX_VERSION }}
+      gh_buildx_platforms: ${{ steps.set_env_variables.outputs.BUILDX_PLATFORMS }}
+
+    steps:
+      - id: set_env_variables
+        name: Set Environment Variables
+        run: |
+          if [ "${{ env.TARGET_BRANCH }}" == "main" ] ]; then
+            echo "BUILDX_DRIVER=cloud" >> $GITHUB_OUTPUT
+            echo "BUILDX_VERSION=develop:latest" >> $GITHUB_OUTPUT
+            echo "BUILDX_PLATFORMS=linux/amd64" >> $GITHUB_OUTPUT
+            echo "BUILDX_ENDPOINT" >> $GITHUB_OUTPUT
+          else
+            echo "BUILDX_DRIVER=docker-container" >> $GITHUB_OUTPUT
+            echo "BUILDX_VERSION=latest" >> $GITHUB_OUTPUT
+            echo "BUILDX_PLATFORMS=linux/amd64" >> $GITHUB_OUTPUT
+            echo "BUILDX_ENDPOINT=" >> $GITHUB_OUTPUT
+          fi
+          echo "TARGET_BRANCH=${{ env.TARGET_BRANCH }}" >> $GITHUB_OUTPUT
+
+  branch_build_push:
+    runs-on: cicd-main-01
+    needs: [branch_build_setup]
+    env:
+      BRANCH_TAG: develop
+      TARGET_BRANCH: ${{ needs.branch_build_setup.outputs.gh_branch_name }}
+      BUILDX_DRIVER: ${{ needs.branch_build_setup.outputs.gh_buildx_driver }}
+      BUILDX_VERSION: ${{ needs.branch_build_setup.outputs.gh_buildx_version }}
+      BUILDX_PLATFORMS: ${{ needs.branch_build_setup.outputs.gh_buildx_platforms }}
+      BUILDX_ENDPOINT: ${{ needs.branch_build_setup.outputs.gh_buildx_endpoint }}
+    steps:
+      - name: Set Docker Tag
+        run: |
+          echo "Target Branch: ${{ needs.branch_build_setup.outputs.gh_branch_name }}"
+          if [[ ${{ github.ref }} == refs/heads/release/* ]]; then
+              # For release branches, extract the version
+              TAG=uat
+            elif [[ ${{ github.ref }} == refs/heads/develop ]]; then
+              TAG=develop  
+            elif [[ ${{ github.ref }} == refs/heads/main ]]; then
+              TAG=production  
+            else
+              # For other branches, use the branch name
+              BRANCH=$(echo ${{ github.ref }} | sed -e 's,.*/\(.*\),\1,')
+              TAG=${BRANCH}
+            fi
+          echo "BRANCH_TAG=${TAG}" >> $GITHUB_ENV
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+        with:
+          driver: ${{ env.BUILDX_DRIVER }}
+          version: ${{ env.BUILDX_VERSION }}
+          endpoint: ${{ env.BUILDX_ENDPOINT }}
+
+      - name: Setup Docker Meta
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.DOCKER_IMAGE }}
+          tags: |
+            type=raw,value=${{ env.BRANCH_TAG }}-latest,enable=true
+            type=sha,prefix=${{ env.BRANCH_TAG }}-,format=short
+
+      - name: Build and Push to Docker Hub
+        uses: docker/build-push-action@v5.3.0
+        with:
+          platforms: ${{ env.BUILDX_PLATFORMS }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+        env:
+          DOCKER_BUILDKIT: 1
+          DOCKER_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKER_PASSWORD: ${{ secrets.DOCKERHUB_TOKEN }}

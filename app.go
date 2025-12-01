@@ -139,6 +139,7 @@ func (this *App) handleUnbulkableRequest(ctx context.Context, requestType string
 
 func (this *App) flush(ctx context.Context) {
 	bulk := this.es.Bulk().Refresh(this.refresh)
+	logrus.Info("[push] flushing ", this.buffer.Length(), " items")
 
 	for _, element := range this.buffer.Elements() {
 		bulk.Add(element)

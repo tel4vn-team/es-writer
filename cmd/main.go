@@ -14,6 +14,7 @@ import (
 )
 
 func main() {
+	logrus.Infoln("start es-writer")
 	ctx := context.Background()
 	ctn := es_writer.NewContainer()
 
@@ -37,6 +38,7 @@ func main() {
 		logrus.Infoln("====================================")
 		logrus.SetLevel(logrus.DebugLevel)
 	}
+
 	app, err, stop := ctn.App()
 	if err != nil {
 		logrus.
@@ -62,6 +64,8 @@ func main() {
 
 	terminate := make(chan os.Signal, 1)
 	signal.Notify(terminate, os.Interrupt, syscall.SIGTERM)
+	logrus.Infoln("ES Writer is running...")
+
 	<-terminate
 	os.Exit(1)
 }
